@@ -1,7 +1,8 @@
 name: Keep Supabase Alive
 on:
   schedule:
-    - cron: '0 3 */3 * *'  # UTC 3:00（JST 12:00）に発動。詳細は下記
+    # UTC。1日4回（3日おき1回では、別プロジェクトで停止の予告が届いた）。GitHub の定期実行は半日前後遅れることがある
+    - cron: '17 */6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -10,6 +11,7 @@ permissions:
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -17,20 +19,34 @@ jobs:
         run: |
           # 失敗(HTTPエラー・一時停止)なら実行を失敗させ、GitHubからのメールで気づけるようにする
           # 新しい鍵(sb_publishable_...)は apikey ヘッダーだけで送る
-          curl -fsS --max-time 30 --retry 3 --retry-delay 20 \
-            -X POST "${{ secrets.SUPABASE_URL }}/rest/v1/rpc/get_replay" \
-            -H "apikey: ${{ secrets.SUPABASE_KEY }}" \
-            -H "Content-Type: application/json" \
-            -d '{"p_hash":"0000000000000000"}' \
-            -o /dev/null
+          for i in 1 2 3 4 5; do
+            curl -fsS --max-time 30 --retry 3 --retry-delay 20 \
+              -X POST "${{ secrets.SUPABASE_URL }}/rest/v1/rpc/get_replay" \
+              -H "apikey: ${{ secrets.SUPABASE_KEY }}" \
+              -H "Content-Type: application/json" \
+              -d '{"p_hash":"0000000000000000"}' \
+              -o /dev/null || exit 1
+            echo "OK $i"
+            sleep 2
+          done
 
       - name: Log run (keeps this workflow's own schedule from being disabled after 60 days of repo inactivity)
         if: ${{ !cancelled() }}  # pingが失敗してもコミットは続ける
         run: |
+          # 毎回コミットすると多すぎるので、ログの最後の行が7日以上前のときだけ追記する
+          # (checkout は浅いクローンなので、git log ではなくログの日時で判定する)
+          last=$(tail -n 1 keep-alive.log 2>/dev/null | cut -d' ' -f1 || true)
+          last_s=0
+          if [ -n "$last" ]; then
+            last_s=$(date -u -d "$last" +%s 2>/dev/null || echo 0)
+          fi
+          if [ $(( $(date -u +%s) - last_s )) -lt $(( 7 * 86400 )) ]; then
+            echo "前回の追記($last)から7日未満なのでコミットしない"
+            exit 0
+          fi
           echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) ping" >> keep-alive.log
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add keep-alive.log
           git commit -m "chore: keep-alive ping log" || exit 0
           git push
-
